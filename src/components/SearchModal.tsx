@@ -6,6 +6,7 @@ import { useWatchlistStore } from "../store/useWatchlistStore";
 import { useToastStore } from "../store/useToastStore";
 
 import { useDialogFocus } from "../lib/useDialogFocus";
+import { usePageScrollLock } from "../lib/usePageScrollLock";
 import { useStockSearch } from "../lib/useStockSearch";
 import type { SearchResultItem } from "../types/api";
 
@@ -85,40 +86,10 @@ export default function SearchModal({ onClose, onOpenWhatIf, onOpenPaperTrade }:
 
   /* ── 포커스 트랩 + 닫힐 때 초점 복귀 (위에 차트 모달이 열리면 트랩 양보) ── */
   useDialogFocus(panelRef, !selectedStock);
+  usePageScrollLock();
 
   useEffect(() => {
-    const root = document.documentElement;
-    const body = document.body;
-    const { scrollX, scrollY } = window;
-    const previousRootStyles = {
-      overflow: root.style.overflow,
-      overscrollBehavior: root.style.overscrollBehavior,
-    };
-    const previousBodyStyles = {
-      position: body.style.position,
-      top: body.style.top,
-      left: body.style.left,
-      width: body.style.width,
-      paddingRight: body.style.paddingRight,
-    };
-    const scrollbarWidth = window.innerWidth - root.clientWidth;
-    if (scrollbarWidth > 0) {
-      const padding = getComputedStyle(body).paddingRight;
-      body.style.paddingRight = `calc(${padding} + ${scrollbarWidth}px)`;
-    }
-
-    // Freeze the page at its current position, including on mobile browsers.
-    Object.assign(root.style, { overflow: "hidden", overscrollBehavior: "none" });
-    Object.assign(body.style, { position: "fixed", top: `${-scrollY}px`, left: `${-scrollX}px`, width: "100%" });
     inputRef.current?.focus({ preventScroll: true });
-
-    return () => {
-      Object.assign(root.style, previousRootStyles);
-      Object.assign(body.style, previousBodyStyles);
-      if (window.scrollX !== scrollX || window.scrollY !== scrollY) {
-        window.scrollTo({ left: scrollX, top: scrollY, behavior: "instant" });
-      }
-    };
   }, []);
 
   /* ── 모달 밖 pointerdown으로 초점이 빠져나가는 것 방지 ── */

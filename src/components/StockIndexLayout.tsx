@@ -15,6 +15,7 @@ import type { SearchResultItem, StockPick } from "../types/api";
 import type { MarketTrendsProps } from "./MarketTrends";
 import { ChartBarIcon, TrendingUpIcon, NewspaperIcon, CurrencyDollarIcon, BookOpenIcon, MagnifyingGlassIcon, SparklesIcon, QuestionMarkCircleIcon, XMarkIcon } from "./ui/Icons";
 import { Q, fetchers } from "../lib/queries";
+import { getNewsVisit } from "../lib/newsVisit";
 import { useDialogFocus } from "../lib/useDialogFocus";
 import { THEMES } from "../config/themes";
 
@@ -44,10 +45,12 @@ const TAB_ANIM = {
 function SectionContent({
   activeTab,
   onOpenSearch,
+  newsVisit,
   ...marketTrendsProps
 }: MarketTrendsProps & {
   activeTab: TabId;
   onOpenSearch: React.MouseEventHandler<HTMLButtonElement>;
+  newsVisit: string[] | null;
 }) {
   return (
     <Suspense fallback={null}>
@@ -55,7 +58,7 @@ function SectionContent({
         <MotionDiv key={activeTab} {...TAB_ANIM}>
           {activeTab === "market"    && <MarketDashboard />}
           {activeTab === "chart"     && <MarketTrends {...marketTrendsProps} />}
-          {activeTab === "news"      && <NewsSection />}
+          {activeTab === "news"      && <NewsSection previousVisit={newsVisit} onOpenSearch={onOpenSearch} />}
           {activeTab === "portfolio" && <PaperPortfolio onOpenSearch={onOpenSearch} />}
           {activeTab === "ai"        && <AIChatSection />}
         </MotionDiv>
@@ -144,6 +147,7 @@ function HelpModal({ onClose }: { onClose: () => void }) {
 
 export default function StockIndexDashboard() {
   const [activeTab, setActiveTab]   = useState<TabId>("market");
+  const [newsVisit, setNewsVisit]   = useState<string[] | null>(null);
   const [showSearch, setShowSearch] = useState(false);
   const [showHelp, setShowHelp]     = useState(false);
   const [whatIf, setWhatIf] = useState<MarketTrendsProps["whatIf"]>(null);
@@ -179,6 +183,7 @@ export default function StockIndexDashboard() {
 
   const selectTab = (tab: TabId) => {
     if (tab !== "chart") setWhatIf(null);
+    if (tab === "news" && activeTab !== "news") setNewsVisit(getNewsVisit());
     setActiveTab(tab);
   };
 
@@ -193,6 +198,7 @@ export default function StockIndexDashboard() {
 
   const sectionProps = {
     activeTab,
+    newsVisit,
     whatIf,
     onOpenWhatIf: () => openWhatIf(),
     onCloseWhatIf: () => setWhatIf(null),

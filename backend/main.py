@@ -2462,11 +2462,11 @@ _NEWS_TTL = 300  # 5분 — 뉴스 탭 특성상 신선도가 중요, SWR이라 
 
 
 def _fetch_news() -> dict:
-    # 경제·증권 RSS (2026-07 기준 동작 확인 — 서울경제/조선비즈/이데일리/한경 RSS는 폐지됨)
+    # 국내 경제 뉴스와 S&P 500·나스닥 종합지수 관련 뉴스 RSS
     FEEDS = [
         ("https://www.yna.co.kr/rss/economy.xml",   "연합뉴스",      "KR"),
         ("https://rss.mt.co.kr/mt_news.xml",        "머니투데이",    "KR"),
-        ("https://finance.yahoo.com/news/rssindex", "Yahoo Finance", "US"),
+        ("https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC&region=US&lang=en-US", "Yahoo Finance", "US"),
     ]
 
     # 주식 핵심 키워드 — 반드시 하나 이상 포함
@@ -2475,6 +2475,7 @@ def _fetch_news() -> dict:
         "ETF", "나스닥", "S&P", "다우", "선물", "공매도",
         "시총", "종목", "배당", "공모주", "상장", "장세",
         "특징주", "급등", "급락", "상한가", "하한가", "신고가", "IPO",
+        "실적", "영업이익", "자사주", "유상증자", "무상증자", "합병",
     ]
 
     from email.utils import parsedate_to_datetime
@@ -2492,7 +2493,7 @@ def _fetch_news() -> dict:
             return None
 
     items: list[dict] = []
-    MAX_PER_FEED = 10
+    MAX_PER_FEED = 20
     for url, source, market in FEEDS:
         try:
             resp = httpx.get(url, timeout=6, follow_redirects=True,
@@ -2520,7 +2521,7 @@ def _fetch_news() -> dict:
                         except Exception:
                             pass
                 is_stock = source == "Yahoo Finance" or any(kw in title for kw in STOCK_KW)
-                if title and is_stock:
+                if title and link.startswith(("https://", "http://")) and is_stock:
                     items.append({"title": title, "link": link, "source": source,
                                   "market": market, "published": published})
                     picked += 1
@@ -2533,7 +2534,7 @@ def _fetch_news() -> dict:
     if not items:
         # 전 피드 실패 — 예외를 올려 SWR이 기존 캐시를 유지하게 함
         raise RuntimeError("모든 뉴스 피드 수집 실패")
-    return {"items": items}
+    return {"items": items, "fetched_at": datetime.now(_timezone.utc).isoformat()}
 
 
 @app.get("/news")

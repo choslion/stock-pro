@@ -296,6 +296,7 @@ export interface NewsItem {
 
 export interface NewsData {
   items: NewsItem[];
+  fetched_at?: string;
 }
 
 // ── /chart ────────────────────────────────────────────────────────────────────

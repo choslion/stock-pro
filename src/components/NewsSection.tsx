@@ -1,165 +1,241 @@
-import { useState, useMemo } from "react";
+import { useEffect, useId, useMemo, useState, type MouseEventHandler } from "react";
+import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Q, fetchers } from "../lib/queries";
-import type { NewsItem } from "../types/api";
-import Card from "./ui/Card";
+import { getNewsArticles, getNewsStories, type NewsStory } from "../lib/newsFeed";
+import { rememberNewsVisit } from "../lib/newsVisit";
+import { useWatchlistStore } from "../store/useWatchlistStore";
+import StockChartModal from "./StockChartModal";
 import Spin from "./ui/Spin";
 import ErrorBlock from "./ui/ErrorBlock";
 import parseError from "../lib/parseError";
-import { NewspaperIcon } from "./ui/Icons";
+import { BookmarkIcon, ChevronDownIcon, NewspaperIcon, TrendingUpIcon } from "./ui/Icons";
 
-// 뉴스는 백엔드가 30분 캐시하므로 1분 폴링 대신 5분 주기로 갱신
 const NEWS_REFETCH_MS = 5 * 60 * 1000;
-
-const SOURCE_COLORS: Record<string, string> = {
-  "연합뉴스":      "text-blue-400",
-  "머니투데이":    "text-emerald-400",
-  "Yahoo Finance": "text-purple-400",
-};
-const DEFAULT_SOURCE_COLOR = "text-gray-400";
-
-const MARKET_LABEL: Record<string, string> = { KR: "국내", US: "해외" };
-
-type MarketFilter = "all" | "KR" | "US";
-
-const FILTERS: Array<{ id: MarketFilter; label: string }> = [
+const MARKET_LABEL = { KR: "국내", US: "해외" };
+const FILTERS = [
   { id: "all", label: "전체" },
-  { id: "KR",  label: "국내" },
-  { id: "US",  label: "해외" },
-];
+  { id: "KR", label: "국내" },
+  { id: "US", label: "해외" },
+] as const;
+const collectionTime = new Intl.DateTimeFormat("ko-KR", {
+  timeZone: "Asia/Seoul", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+});
+const MARKET_DAY = {
+  KR: new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit" }),
+  US: new Intl.DateTimeFormat("sv-SE", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }),
+};
 
-function fmtRelative(iso: string | null): string | null {
-  if (!iso) return null;
-  const diffMs = Date.now() - new Date(iso).getTime();
-  if (Number.isNaN(diffMs) || diffMs < 0) return null;
-  const min = Math.floor(diffMs / 60000);
-  if (min < 1)  return "방금 전";
-  if (min < 60) return `${min}분 전`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24)  return `${hr}시간 전`;
-  return `${Math.floor(hr / 24)}일 전`;
+type MarketFilter = (typeof FILTERS)[number]["id"];
+type NewsStock = NewsStory["watchlist"][number];
+
+function relativeTime(publishedAt: number | null): string | null {
+  if (publishedAt === null) return null;
+  const minutes = Math.floor((Date.now() - publishedAt) / 60000);
+  if (minutes < 0) return null;
+  if (minutes === 0) return "방금 전";
+  if (minutes < 60) return `${minutes}분 전`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}시간 전`;
+  return `${Math.floor(minutes / 1440)}일 전`;
 }
 
-const kstDay = (d: Date) => d.toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul" });
-
-/** 시간대 섹션 라벨 — 목록이 최신순이라 같은 섹션은 자연히 연속된다 */
-function bucketOf(iso: string | null, now: Date): string {
-  if (!iso) return "이전 소식";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "이전 소식";
-  if (now.getTime() - d.getTime() < 60 * 60 * 1000) return "최근 1시간";
-  if (kstDay(d) === kstDay(now)) return "오늘";
-  if (kstDay(d) === kstDay(new Date(now.getTime() - 86400000))) return "어제";
-  return "이전 소식";
+interface StoryActions {
+  previousVisit: ReadonlySet<string> | null;
+  showMarket: boolean;
+  onOpenChart: (stock: NewsStock) => void;
 }
 
-interface NewsGroup { bucket: string; items: NewsItem[]; }
+function StoryRow({ story: { lead, articles, watchlist, newCount }, previousVisit, showMarket, onOpenChart }: StoryActions & { story: NewsStory }) {
+  const [relatedOpen, setRelatedOpen] = useState(false);
+  const relatedId = useId();
+  const related = articles.slice(1);
 
-export default function NewsSection() {
+  return (
+    <li className="px-4 py-3.5 transition-colors hover:bg-slate-800/25 sm:px-7 sm:py-4">
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs leading-5 text-slate-400">
+        <span className="font-medium text-slate-300">{lead.source}</span>
+        {showMarket && <span>{MARKET_LABEL[lead.market]}</span>}
+        {lead.published && lead.publishedAt !== null && (
+          <time className="tabular-nums" dateTime={lead.published}>{relativeTime(lead.publishedAt) ?? collectionTime.format(lead.publishedAt)}</time>
+        )}
+        {newCount > 0 && (
+          <span className="ml-auto inline-flex items-center gap-1.5 whitespace-nowrap font-medium text-blue-300">
+            <span className="h-1.5 w-1.5 rounded-full bg-blue-400" aria-hidden="true" />
+            새 기사 {newCount}건
+          </span>
+        )}
+      </div>
+      <h5 className="mt-1 text-[15px] font-medium leading-relaxed text-slate-100 sm:text-base">
+        <a href={lead.link} target="_blank" rel="noopener noreferrer" className="break-keep rounded-sm [overflow-wrap:anywhere] hover:text-blue-200 hover:underline hover:underline-offset-4 focus-visible:outline focus-visible:outline-blue-400">
+          {lead.title}
+        </a>
+      </h5>
+
+      {(watchlist.length > 0 || related.length > 0) && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+          {watchlist.map((stock) => (
+            <button
+              key={`${stock.market}:${stock.ticker}`}
+              type="button"
+              aria-haspopup="dialog"
+              onClick={(event) => {
+                event.currentTarget.focus({ preventScroll: true });
+                onOpenChart(stock);
+              }}
+              className="inline-flex min-h-10 max-w-full items-center gap-1.5 rounded-lg bg-slate-800/80 px-3 py-1.5 text-left text-xs font-medium text-blue-200 [overflow-wrap:anywhere] hover:bg-slate-700 focus-visible:outline focus-visible:outline-blue-400"
+            >
+              <TrendingUpIcon className="h-4 w-4 shrink-0" />
+              <span>{stock.name} 차트</span>
+            </button>
+          ))}
+          {related.length > 0 && (
+            <button
+              type="button"
+              aria-expanded={relatedOpen}
+              aria-controls={relatedId}
+              onClick={() => setRelatedOpen((open) => !open)}
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-slate-300 hover:bg-slate-800/80 hover:text-white focus-visible:outline focus-visible:outline-blue-400"
+            >
+              관련 기사 {related.length}건
+              <ChevronDownIcon className={`h-3.5 w-3.5 ${relatedOpen ? "rotate-180" : ""}`} />
+            </button>
+          )}
+        </div>
+      )}
+      {related.length > 0 && (
+        <ul id={relatedId} hidden={!relatedOpen} className="mt-2.5 divide-y divide-slate-700/60 border-l border-slate-700 pl-3 sm:pl-4">
+          {related.map((article) => (
+            <li key={article.id} className="py-2 first:pt-0 last:pb-0">
+              <a href={article.link} target="_blank" rel="noopener noreferrer" className="break-keep rounded-sm text-sm leading-relaxed text-slate-200 [overflow-wrap:anywhere] hover:text-blue-200 hover:underline focus-visible:outline focus-visible:outline-blue-400">
+                {article.title}
+              </a>
+              <p className="mt-0.5 text-xs text-slate-400">
+                {article.source}
+                {previousVisit && !previousVisit.has(article.id) && <span className="ml-2 text-blue-300">새 기사</span>}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+function StoryList({ stories, ...actions }: StoryActions & { stories: NewsStory[] }) {
+  return (
+    <ul className="divide-y divide-slate-800">
+      {stories.map((story) => <StoryRow key={story.id} story={story} {...actions} />)}
+    </ul>
+  );
+}
+
+export default function NewsSection({
+  previousVisit,
+  onOpenSearch,
+}: {
+  previousVisit: string[] | null;
+  onOpenSearch: MouseEventHandler<HTMLButtonElement>;
+}) {
   const [filter, setFilter] = useState<MarketFilter>("all");
-
-  const { data, error, isLoading, refetch, dataUpdatedAt } = useQuery({
-    queryKey:        Q.news(),
-    queryFn:         fetchers.news,
-    staleTime:       NEWS_REFETCH_MS,
+  const [chartStock, setChartStock] = useState<NewsStock | null>(null);
+  const entries = useWatchlistStore((state) => state.entries);
+  const { data, error, isLoading, refetch } = useQuery({
+    queryKey: Q.news(),
+    queryFn: fetchers.news,
+    staleTime: NEWS_REFETCH_MS,
     refetchInterval: NEWS_REFETCH_MS,
   });
 
-  const groups = useMemo<NewsGroup[]>(() => {
-    const all = data?.items ?? [];
-    const filtered = filter === "all" ? all : all.filter((it) => it.market === filter);
-    const now = new Date();
-    const out: NewsGroup[] = [];
-    for (const item of filtered) {
-      const bucket = bucketOf(item.published, now);
-      const last = out[out.length - 1];
-      if (last && last.bucket === bucket) last.items.push(item);
-      else out.push({ bucket, items: [item] });
-    }
-    return out;
-  }, [data, filter]);
+  const articles = useMemo(() => getNewsArticles(data?.items ?? []), [data?.items]);
+  const previouslyShown = useMemo(() => previousVisit === null ? null : new Set(previousVisit), [previousVisit]);
+  const stories = useMemo(() => getNewsStories(articles, entries, previouslyShown), [articles, entries, previouslyShown]);
 
-  const isEmpty = groups.length === 0;
+  useEffect(() => {
+    rememberNewsVisit(articles.map(({ id }) => id));
+  }, [articles]);
 
-  const fetchedAt = dataUpdatedAt ? new Date(dataUpdatedAt) : null;
+  const visibleStories = filter === "all" ? stories : stories.filter(({ lead }) => lead.market === filter);
+  const followedStories = visibleStories.filter(({ watchlist }) => watchlist.length > 0)
+    .sort((a, b) => Number(b.newCount > 0) - Number(a.newCount > 0));
+  const newStories = visibleStories.filter(({ watchlist, newCount }) => watchlist.length === 0 && newCount > 0);
+  const remainingStories = visibleStories.filter(({ watchlist, newCount }) => watchlist.length === 0 && !newCount);
+  const hasNewStories = newStories.length > 0 || followedStories.some(({ newCount }) => newCount > 0);
+  const collectedAt = data?.fetched_at ? Date.parse(data.fetched_at) : NaN;
+  const storyActions = { previousVisit: previouslyShown, showMarket: filter === "all", onOpenChart: setChartStock };
 
   return (
-    <Card title="시장을 움직이는 주요 소식" icon={NewspaperIcon}>
-      {/* 필터 칩 + 기준 시각 */}
-      <div className="mb-3 flex items-center justify-between">
-        <div className="flex gap-1 bg-gray-700/40 rounded-full p-0.5" role="group" aria-label="뉴스 필터">
-          {FILTERS.map((f) => (
+    <div className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-md shadow-slate-950/25">
+      <header className="border-b border-slate-700/80 bg-slate-800/40 px-4 pt-4 sm:px-7 sm:pt-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
+          <h3 className="flex items-center gap-2 text-lg font-semibold leading-7 tracking-tight text-slate-100 sm:text-xl">
+            <NewspaperIcon className="h-4 w-4 shrink-0 text-blue-300" />
+            시장 뉴스
+          </h3>
+          {Number.isFinite(collectedAt) && <time dateTime={data?.fetched_at} className="text-xs text-slate-400">{collectionTime.format(collectedAt)} 수집</time>}
+        </div>
+        <div className="-mb-px mt-2 flex gap-1" role="group" aria-label="뉴스 필터">
+          {FILTERS.map(({ id, label }) => (
             <button
-              key={f.id}
-              onClick={() => setFilter(f.id)}
-              aria-pressed={filter === f.id}
-              className={`px-3 py-0.5 rounded-full text-xs font-medium transition-colors ${
-                filter === f.id
-                  ? "bg-blue-500 text-white"
-                  : "text-gray-400 hover:text-gray-200"
-              }`}
+              key={id}
+              type="button"
+              onClick={() => setFilter(id)}
+              aria-pressed={filter === id}
+              className={`min-h-11 border-b-2 px-3.5 text-sm font-medium focus-visible:outline focus-visible:outline-offset-[-3px] focus-visible:outline-blue-400 ${filter === id ? "border-blue-400 text-blue-200" : "border-transparent text-slate-300 hover:text-white"}`}
             >
-              {f.label}
+              {label}
             </button>
           ))}
         </div>
-        <span className="text-[11px] text-gray-500">
-          {fetchedAt
-            ? fetchedAt.toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" }) + " 기준"
-            : ""}
-        </span>
-      </div>
+      </header>
 
       {isLoading ? (
-        <div className="flex items-center justify-center h-[240px]">
-          <Spin />
-        </div>
+        <div className="flex h-56 items-center justify-center" role="status" aria-label="뉴스 불러오는 중"><Spin /></div>
       ) : error && !data ? (
-        <ErrorBlock message={parseError(error)} onRetry={refetch} />
-      ) : isEmpty ? (
-        <p className="text-gray-500 text-center py-8 text-sm">표시할 뉴스가 없습니다.</p>
+        <div className="p-4 sm:px-7"><ErrorBlock message={parseError(error)} onRetry={refetch} /></div>
+      ) : visibleStories.length === 0 ? (
+        <p className="py-8 text-center text-sm text-slate-400">표시할 뉴스가 없습니다.</p>
       ) : (
         <div>
-          {groups.map((group) => (
-            <section key={group.bucket} className="mb-1 last:mb-0">
-              <h4 className="flex items-center gap-2 px-2 pt-3 pb-1.5">
-                <span className="text-[11px] font-semibold text-gray-500">{group.bucket}</span>
-                <span className="flex-1 h-px bg-gray-700/50" aria-hidden="true" />
+          <section>
+            <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-3 border-b border-slate-800 px-4 sm:px-7">
+              <h4 className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">
+                <BookmarkIcon className="h-4 w-4 shrink-0 text-blue-300" />
+                내 관심종목 소식
               </h4>
-              <ul className="divide-y divide-gray-700/40">
-                {group.items.map((item) => {
-                  const meta = [
-                    MARKET_LABEL[item.market] ?? item.market,
-                    fmtRelative(item.published),
-                  ].filter(Boolean);
-                  return (
-                    <li key={item.link}>
-                      <a
-                        href={item.link}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="block px-2 py-2.5 rounded-lg hover:bg-gray-700/30 transition-colors group"
-                      >
-                        <p className="text-sm text-gray-200 group-hover:text-white leading-snug">
-                          {item.title}
-                        </p>
-                        <p className="mt-1 text-[11px] text-gray-500">
-                          <span className={`font-medium ${SOURCE_COLORS[item.source] ?? DEFAULT_SOURCE_COLOR}`}>
-                            {item.source}
-                          </span>
-                          {meta.map((m, i) => (
-                            <span key={i}> · {m}</span>
-                          ))}
-                        </p>
-                      </a>
-                    </li>
-                  );
-                })}
-              </ul>
+              <button type="button" onClick={onOpenSearch} className="min-h-10 rounded-md px-1 text-xs font-medium text-blue-300 hover:text-blue-100 hover:underline focus-visible:outline focus-visible:outline-blue-400">
+                관심종목 추가
+              </button>
+            </div>
+            {followedStories.length > 0 ? (
+              <StoryList stories={followedStories} {...storyActions} />
+            ) : (
+              <p className="px-4 py-4 text-sm leading-relaxed text-slate-400 sm:px-7">
+                {entries.length ? "수집된 뉴스에 관심종목 소식이 없어요." : "관심종목을 추가하면 관련 기사를 모아볼 수 있어요."}
+              </p>
+            )}
+          </section>
+          {newStories.length > 0 && (
+            <section>
+              <h4 className="border-y border-slate-800 bg-slate-800/40 px-4 py-2.5 text-sm font-semibold text-slate-100 sm:px-7">지난 방문 이후 새 소식</h4>
+              <StoryList stories={newStories} {...storyActions} />
             </section>
-          ))}
+          )}
+          {remainingStories.length > 0 && (
+            <section>
+              <h4 className="border-y border-slate-800 bg-slate-800/40 px-4 py-2.5 text-sm font-semibold text-slate-100 sm:px-7">{hasNewStories ? "이전 소식" : "최신 소식"}</h4>
+              <StoryList stories={remainingStories} {...storyActions} />
+            </section>
+          )}
         </div>
       )}
-    </Card>
+      {chartStock && createPortal(
+        <StockChartModal
+          stock={chartStock}
+          articleDate={chartStock.publishedAt === null ? null : MARKET_DAY[chartStock.market].format(chartStock.publishedAt)}
+          onClose={() => setChartStock(null)}
+        />,
+        document.body,
+      )}
+    </div>
   );
 }
