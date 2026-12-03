@@ -296,6 +296,7 @@ export interface NewsItem {
 
 export interface NewsData {
   items: NewsItem[];
+  official_items?: NewsItem[];
   fetched_at?: string;
 }
 

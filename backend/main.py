@@ -2462,14 +2462,18 @@ _NEWS_TTL = 300  # 5분 — 뉴스 탭 특성상 신선도가 중요, SWR이라 
 
 
 def _fetch_news() -> dict:
-    # 국내 경제 뉴스와 S&P 500·나스닥 종합지수 관련 뉴스 RSS
-    FEEDS = [
-        ("https://www.yna.co.kr/rss/economy.xml",   "연합뉴스",      "KR"),
-        ("https://rss.mt.co.kr/mt_news.xml",        "머니투데이",    "KR"),
-        ("https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC&region=US&lang=en-US", "Yahoo Finance", "US"),
+    news_feeds = [
+        ("https://www.yna.co.kr/rss/economy.xml", "연합뉴스", "KR", True),
+        ("https://rss.mt.co.kr/mt_news.xml", "머니투데이", "KR", True),
+        ("https://www.hankyung.com/feed/finance", "한국경제", "KR", False),
+        ("https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC&region=US&lang=en-US", "Yahoo Finance", "US", False),
+    ]
+    official_feeds = [
+        ("https://www.bok.or.kr/portal/bbs/P0000559/news.rss?menuNo=200690", "한국은행", "KR", False),
+        ("https://www.federalreserve.gov/feeds/press_monetary.xml", "미 연준", "US", False),
     ]
 
-    # 주식 핵심 키워드 — 반드시 하나 이상 포함
+    # 일반 경제 피드에서는 증시 관련 제목만 골라낸다.
     STOCK_KW = [
         "주가", "코스피", "코스닥", "증시", "주식", "증권",
         "ETF", "나스닥", "S&P", "다우", "선물", "공매도",
@@ -2481,7 +2485,7 @@ def _fetch_news() -> dict:
     from email.utils import parsedate_to_datetime
 
     def _parse_pubdate(text: str):
-        """RFC822(연합·머투)와 ISO 8601(Yahoo) 형식 모두 처리."""
+        """RSS 발행 시각에 쓰이는 RFC822와 ISO 8601 형식을 처리한다."""
         text = text.strip()
         try:
             return parsedate_to_datetime(text)
@@ -2492,18 +2496,17 @@ def _fetch_news() -> dict:
         except Exception:
             return None
 
-    items: list[dict] = []
-    MAX_PER_FEED = 20
-    for url, source, market in FEEDS:
+    def fetch_feed(feed: tuple[str, str, str, bool], limit: int) -> list[dict]:
+        url, source, market, filter_market_titles = feed
+        cache_key = f"news-feed:{source}"
+        entries: list[dict] = []
         try:
             resp = httpx.get(url, timeout=6, follow_redirects=True,
                              headers={"User-Agent": "Mozilla/5.0"})
             resp.raise_for_status()
             root = ET.fromstring(resp.content)
-            picked = 0
-            # 일반 경제 피드는 앞쪽 기사가 주식과 무관할 수 있어 넉넉히 훑으며 골라낸다
             for el in root.findall(".//item"):
-                if picked >= MAX_PER_FEED:
+                if len(entries) >= limit:
                     break
                 title_el = el.find("title")
                 link_el  = el.find("link")
@@ -2520,21 +2523,32 @@ def _fetch_news() -> dict:
                             published = dt.astimezone(_timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                         except Exception:
                             pass
-                is_stock = source == "Yahoo Finance" or any(kw in title for kw in STOCK_KW)
+                is_stock = not filter_market_titles or any(kw in title for kw in STOCK_KW)
                 if title and link.startswith(("https://", "http://")) and is_stock:
-                    items.append({"title": title, "link": link, "source": source,
-                                  "market": market, "published": published})
-                    picked += 1
+                    entries.append({"title": title, "link": link, "source": source,
+                                    "market": market, "published": published})
         except Exception:
-            pass
+            cached = _cache.get(cache_key)
+            if cached and time.time() - cached["ts"] < _CACHE_HARD_TTL:
+                return cached["data"]
+            return []
+        _cache[cache_key] = {"data": entries, "ts": time.time()}
+        return entries
 
-    # 소스 구분 없이 최신순 정렬 (발행 시각 없는 항목은 뒤로)
+    # 해외 피드가 늦거나 실패해도 다른 출처의 수집은 진행한다.
+    with ThreadPoolExecutor(max_workers=len(news_feeds) + len(official_feeds)) as pool:
+        news_jobs = [pool.submit(fetch_feed, feed, 20) for feed in news_feeds]
+        official_jobs = [pool.submit(fetch_feed, feed, 5) for feed in official_feeds]
+        items = [item for job in news_jobs for item in job.result()]
+        official = [item for job in official_jobs for item in job.result()]
+
     items.sort(key=lambda x: x.get("published") or "", reverse=True)
+    official.sort(key=lambda x: x.get("published") or "", reverse=True)
 
-    if not items:
+    if not items and not official:
         # 전 피드 실패 — 예외를 올려 SWR이 기존 캐시를 유지하게 함
         raise RuntimeError("모든 뉴스 피드 수집 실패")
-    return {"items": items, "fetched_at": datetime.now(_timezone.utc).isoformat()}
+    return {"items": items, "official_items": official, "fetched_at": datetime.now(_timezone.utc).isoformat()}
 
 
 @app.get("/news")

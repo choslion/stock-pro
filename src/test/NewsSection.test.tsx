@@ -137,12 +137,40 @@ describe("뉴스 탭", () => {
     const followed = (await screen.findByRole("heading", { name: "내 관심종목 소식" })).closest("section")!;
     expect(within(followed).getByRole("link", { name: samsungReport.title })).toBeInTheDocument();
     expect(screen.getAllByRole("link")[0]).toHaveAccessibleName(samsungReport.title);
+    expect(screen.getAllByRole("link", { name: samsungReport.title })).toHaveLength(1);
 
     fireEvent.click(screen.getByRole("button", { name: "해외" }));
     expect(screen.queryByRole("link", { name: samsungReport.title })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: nvidiaReport.title })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "관심종목 추가" }));
     expect(openSearch).toHaveBeenCalledOnce();
+  });
+
+  it("공식 발표는 방문 기록에 섞지 않고 시장 필터에 맞춰 보여준다", async () => {
+    const koreanRelease = { ...samsungReport, source: "한국은행", title: "통화정책방향", link: "https://www.bok.or.kr/statement" };
+    const usRelease = { ...nvidiaReport, source: "미 연준", title: "FOMC statement", link: "https://www.federalreserve.gov/statement" };
+    mockGet.mockResolvedValue({ data: { items: [samsungReport], official_items: [koreanRelease, usRelease] } });
+    renderWithQuery(<NewsSection previousVisit={null} onOpenSearch={vi.fn()} />);
+
+    const releases = (await screen.findByRole("heading", { name: "공식 발표" })).closest("aside")!;
+    expect(within(releases).getByRole("link", { name: koreanRelease.title })).toBeInTheDocument();
+    expect(within(releases).getByRole("link", { name: usRelease.title })).toBeInTheDocument();
+    await waitFor(() => expect(getNewsVisit()).toEqual([samsungReport.link]));
+
+    fireEvent.click(screen.getByRole("button", { name: "해외" }));
+    expect(screen.queryByRole("link", { name: koreanRelease.title })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: usRelease.title })).toHaveAttribute("href", usRelease.link);
+    expect(screen.getByText("수집된 해외 언론 보도가 없어요.")).toBeInTheDocument();
+  });
+
+  it("모든 출처가 비었을 때 같은 화면에서 다시 불러올 수 있다", async () => {
+    mockGet.mockResolvedValueOnce({ data: { items: [], official_items: [] } });
+    mockGet.mockResolvedValueOnce({ data: { items: [samsungReport] } });
+    renderWithQuery(<NewsSection previousVisit={null} onOpenSearch={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "다시 불러오기" }));
+    expect(await screen.findByRole("link", { name: samsungReport.title })).toBeInTheDocument();
+    expect(screen.queryByText("표시할 뉴스가 없어요.")).not.toBeInTheDocument();
   });
 
   it("기사의 종목 차트를 바로 열어 현지 발행일을 표시하고 닫으면 기사와 필터로 돌아온다", async () => {
