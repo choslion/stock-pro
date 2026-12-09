@@ -62,6 +62,14 @@ FGI_HEADERS = {"User-Agent": "Mozilla/5.0"}
 _cache: dict = {}
 _CACHE_TTL = 60            # 1분 — 이 안이면 fresh
 _CACHE_HARD_TTL = 30 * 60  # 30분 — 이보다 오래된 데이터는 stale 반환 없이 동기 재수집
+# 가장 긴 hard TTL(시장 이벤트 이력 24h)보다 오래된 항목은 어디서도 쓰이지 않는다.
+_CACHE_MAX_AGE = 25 * 60 * 60
+# 검색어·종목별 AI 분석처럼 요청마다 키가 생기는 항목이 메모리를 채우지 않게 하는 상한.
+_CACHE_MAX_ENTRIES = 2000
+# ai_briefing은 재생성 실패 시 옛 브리핑을 계속 보여주기 위해 나이와 무관하게 남긴다.
+_CACHE_KEEP_KEYS = {"ai_briefing"}
+# 호출 제한 카운터가 개수 상한으로 밀려나면 요청을 쏟아부어 한도를 초기화할 수 있다.
+_CACHE_COUNTER_PREFIX = "rl_"
 
 _refresh_inflight: set = set()
 _refresh_lock = threading.Lock()
@@ -87,6 +95,26 @@ def _refresh_in_background(key: str, fetch_fn):
     threading.Thread(target=run, daemon=True).start()
 
 
+def _prune_cache(now: float | None = None) -> None:
+    """오래된 캐시 항목을 지우고, 개수 상한을 넘으면 가장 오래된 항목부터 지운다."""
+    current = time.time() if now is None else now
+    for key, entry in list(_cache.items()):
+        if key in _CACHE_KEEP_KEYS:
+            continue
+        if current - entry.get("ts", current) > _CACHE_MAX_AGE:
+            _cache.pop(key, None)
+
+    evictable = [
+        (entry.get("ts", current), key)
+        for key, entry in list(_cache.items())
+        if key not in _CACHE_KEEP_KEYS and not key.startswith(_CACHE_COUNTER_PREFIX)
+    ]
+    overflow = len(_cache) - _CACHE_MAX_ENTRIES
+    if overflow > 0:
+        for _, key in sorted(evictable)[:overflow]:
+            _cache.pop(key, None)
+
+
 def _get_cached(
     key: str,
     fetch_fn,
@@ -110,7 +138,7 @@ def _get_cached(
         ts   = now
         _cache[key] = {"data": data, "ts": ts}
 
-    fetched_at = datetime.utcfromtimestamp(ts).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fetched_at = datetime.fromtimestamp(ts, _timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # dict/list 모두 처리
     if isinstance(data, dict):
@@ -1182,16 +1210,6 @@ def _fetch_usd_krw() -> float:
     if hist.empty:
         return 1380.0
     return round(float(hist["Close"].iloc[-1]), 2)
-
-
-@app.get("/debug/etf-columns")
-def debug_etf_columns():
-    df = fdr.StockListing("ETF/KR")
-    return {
-        "columns": list(df.columns),
-        "shape": list(df.shape),
-        "sample": df.head(3).fillna("").to_dict(orient="records"),
-    }
 
 
 _OVERSEAS_KWS = [
@@ -2294,7 +2312,10 @@ def _clean_ai_text(text: str) -> str:
 _AI_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 _AI_OUTPUT_CONFIG = {"effort": "low"}
 _AI_NAME_MAX = 40
-_AI_DAILY_LIMIT = 15
+_AI_DAILY_LIMIT = 15       # 전체 사용자 합산 — 비용 상한
+_AI_IP_DAILY_LIMIT = 5     # IP당 — 한 사람이 전체 한도를 다 쓰지 못하게
+_AI_IP_PER_MINUTE = 5
+_rate_limit_lock = threading.Lock()
 
 
 def _extract_ai_text(message) -> str:
@@ -2397,8 +2418,10 @@ def get_ai_stock_analysis(
             low_str   = f"${low20:,.2f}"
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(500, str(e))
+    except Exception:
+        import traceback
+        traceback.print_exc()   # 사용자에겐 안내 문구만, 원인은 로그에
+        raise HTTPException(500, "시세 데이터를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.")
 
     change_pct = (current - prev) / prev * 100
     sign       = "+" if change_pct >= 0 else ""
@@ -2777,32 +2800,49 @@ class ChatRequest(BaseModel):
 
 
 def _get_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host
+    """요청자 IP. X-Forwarded-For는 맨 오른쪽 값을 쓴다.
+
+    프록시는 자신이 본 IP를 목록 끝에 덧붙이고, 그 왼쪽 값은 클라이언트가
+    헤더에 임의로 넣을 수 있다. 맨 왼쪽을 믿으면 헤더만 바꿔 IP별 제한을 피한다.
+    프록시가 여러 단계면 여러 사용자가 같은 IP로 묶여 제한이 더 엄격해질 뿐 뚫리지는 않는다.
+    """
+    hops = [h.strip() for h in request.headers.get("X-Forwarded-For", "").split(",") if h.strip()]
+    if hops:
+        return hops[-1]
+    return request.client.host if request.client else "unknown"
 
 
 def _check_rate_limits(client_ip: str):
+    """채팅·종목 AI 분석이 함께 쓰는 호출 제한. 모든 한도를 확인한 뒤에만 카운트한다."""
     now = time.time()
-
-    # IP당 분당 5회
-    ip_key = f"rl_ip_{client_ip}"
-    recent = [t for t in _cache.get(ip_key, {}).get("ts_list", []) if now - t < 60]
-    if len(recent) >= 5:
-        raise HTTPException(429, "요청이 너무 많습니다. 잠시 후 다시 시도해주세요.")
-    _cache[ip_key] = {"ts_list": recent + [now], "ts": now}
-
-    # 채팅·종목 AI 분석을 합쳐 전체 일일 15회
     today = datetime.now(_timezone.utc).strftime("%Y-%m-%d")
+    ip_key = f"rl_ip_{client_ip}"
+    ip_daily_key = f"rl_ip_daily_{today}_{client_ip}"
     daily_key = f"rl_daily_{today}"
-    count = _cache.get(daily_key, {}).get("count", 0)
-    if count >= _AI_DAILY_LIMIT:
-        raise HTTPException(
-            429,
-            f"오늘 AI 이용 한도({_AI_DAILY_LIMIT}회)에 도달했습니다. 내일 다시 이용해주세요.",
-        )
-    _cache[daily_key] = {"count": count + 1, "ts": now}
+
+    # 동시 요청이 같은 카운트를 읽고 한도를 넘기지 않도록 읽기·쓰기를 묶는다.
+    with _rate_limit_lock:
+        recent = [t for t in _cache.get(ip_key, {}).get("ts_list", []) if now - t < 60]
+        if len(recent) >= _AI_IP_PER_MINUTE:
+            raise HTTPException(429, "요청이 너무 많습니다. 잠시 후 다시 시도해주세요.")
+
+        ip_count = _cache.get(ip_daily_key, {}).get("count", 0)
+        if ip_count >= _AI_IP_DAILY_LIMIT:
+            raise HTTPException(
+                429,
+                f"이 기기의 오늘 AI 이용 한도({_AI_IP_DAILY_LIMIT}회)에 도달했습니다. 내일 다시 이용해주세요.",
+            )
+
+        count = _cache.get(daily_key, {}).get("count", 0)
+        if count >= _AI_DAILY_LIMIT:
+            raise HTTPException(
+                429,
+                f"오늘 AI 이용 한도({_AI_DAILY_LIMIT}회)에 도달했습니다. 내일 다시 이용해주세요.",
+            )
+
+        _cache[ip_key] = {"ts_list": recent + [now], "ts": now}
+        _cache[ip_daily_key] = {"count": ip_count + 1, "ts": now}
+        _cache[daily_key] = {"count": count + 1, "ts": now}
 
 
 def _stream_chat(message: str, history: list[ChatMessage], snapshot: str):
@@ -2846,23 +2886,37 @@ Investment Safety Rules (strictly enforced, no exceptions):
     messages = [{"role": m.role, "content": m.content} for m in history[-6:]]
     messages.append({"role": "user", "content": message})
 
-    client = _anthropic.Anthropic(api_key=api_key)
-    with client.messages.stream(
-        model=_AI_MODEL,
-        max_tokens=1024,
-        output_config=_AI_OUTPUT_CONFIG,
-        system=system_prompt,
-        messages=messages,
-    ) as stream:
-        for text in stream.text_stream:
-            yield f"data: {json.dumps({'text': text}, ensure_ascii=False)}\n\n"
+    sent_any = False
+    try:
+        client = _anthropic.Anthropic(api_key=api_key)
+        with client.messages.stream(
+            model=_AI_MODEL,
+            max_tokens=1024,
+            output_config=_AI_OUTPUT_CONFIG,
+            system=system_prompt,
+            messages=messages,
+        ) as stream:
+            for text in stream.text_stream:
+                sent_any = True
+                yield f"data: {json.dumps({'text': text}, ensure_ascii=False)}\n\n"
+    except Exception:
+        # 응답이 이미 시작돼 상태 코드를 바꿀 수 없으므로 안내 문구를 스트림으로 보낸다.
+        import traceback
+        traceback.print_exc()
+        notice = (
+            "\n\n답변이 중간에 끊겼습니다. 잠시 후 다시 시도해주세요."
+            if sent_any
+            else "답변을 가져오지 못했습니다. 잠시 후 다시 시도해주세요."
+        )
+        yield f"data: {json.dumps({'text': notice}, ensure_ascii=False)}\n\n"
     yield "data: [DONE]\n\n"
 
 
 @app.post("/chat")
 def post_chat(req: ChatRequest, request: Request):
-    _check_rate_limits(_get_client_ip(request))
+    # 거절될 요청이 공유 일일 한도를 깎지 않도록 검증을 먼저 한다.
     req.validate_message()
+    _check_rate_limits(_get_client_ip(request))
 
     # 시장 데이터가 캐시에 없으면 미리 로드
     if not _cache.get("us_indices"):
@@ -2917,6 +2971,10 @@ def _warm_loop():
                 fn()
             except Exception:
                 pass  # 개별 실패는 다음 주기에 재시도
+        try:
+            _prune_cache()
+        except Exception:
+            pass  # 정리 실패가 워머를 멈추지 않게 한다
         time.sleep(_WARM_INTERVAL)
 
 

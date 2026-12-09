@@ -29,3 +29,23 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  backend:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # render.yaml의 운영 버전과 맞춘다.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt
+
+      # backend/에 __init__.py가 없어 discover 대신 파일 경로로 실행한다.
+      - name: Test
+        run: python -m unittest backend/test_*.py
