@@ -11,6 +11,7 @@ const AIChatSection   = lazy(() => import("./AIChatSection"));
 import SearchModal from "./SearchModal";
 import PaperTradeSheet from "./PaperTradeSheet";
 import MarketAlertBanner from "./MarketAlertBanner";
+import SectionErrorBoundary from "./ui/SectionErrorBoundary";
 import type { SearchResultItem, StockPick } from "../types/api";
 import type { MarketTrendsProps } from "./MarketTrends";
 import { ChartBarIcon, TrendingUpIcon, NewspaperIcon, CurrencyDollarIcon, BookOpenIcon, MagnifyingGlassIcon, SparklesIcon, QuestionMarkCircleIcon, XMarkIcon } from "./ui/Icons";
@@ -56,11 +57,14 @@ function SectionContent({
     <Suspense fallback={null}>
       <AnimatePresence mode="wait">
         <MotionDiv key={activeTab} {...TAB_ANIM}>
-          {activeTab === "market"    && <MarketDashboard />}
-          {activeTab === "chart"     && <MarketTrends {...marketTrendsProps} />}
-          {activeTab === "news"      && <NewsSection previousVisit={newsVisit} onOpenSearch={onOpenSearch} />}
-          {activeTab === "portfolio" && <PaperPortfolio onOpenSearch={onOpenSearch} />}
-          {activeTab === "ai"        && <AIChatSection />}
+          {/* MotionDiv가 탭마다 새로 마운트되므로 탭을 바꾸면 오류 상태도 초기화된다. */}
+          <SectionErrorBoundary>
+            {activeTab === "market"    && <MarketDashboard />}
+            {activeTab === "chart"     && <MarketTrends {...marketTrendsProps} />}
+            {activeTab === "news"      && <NewsSection previousVisit={newsVisit} onOpenSearch={onOpenSearch} />}
+            {activeTab === "portfolio" && <PaperPortfolio onOpenSearch={onOpenSearch} />}
+            {activeTab === "ai"        && <AIChatSection />}
+          </SectionErrorBoundary>
         </MotionDiv>
       </AnimatePresence>
     </Suspense>
@@ -136,9 +140,11 @@ function HelpModal({ onClose }: { onClose: () => void }) {
           </p>
         </div>
         <div className="flex-1 overflow-y-auto px-4 py-6">
-          <Suspense fallback={null}>
-            <HelpGuide />
-          </Suspense>
+          <SectionErrorBoundary>
+            <Suspense fallback={null}>
+              <HelpGuide />
+            </Suspense>
+          </SectionErrorBoundary>
         </div>
       </MotionPanel>
     </div>
